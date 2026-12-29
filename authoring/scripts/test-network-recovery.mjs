@@ -10,3 +10,8 @@ assert.ok(await check([new TypeError('network')],{method:'POST'},1));
 assert.equal(await check([{status:503,body:{cancel:async()=>{}}},ok],{},2),undefined);
 assert.ok(await check([{status:401,ok:false,json:async()=>({error:'login'})}],{},1));
 console.log('PASS: GET recovers network/503; mutations and 401 never replayed');
+
+const leaving=new AbortController();
+leaving.abort();
+assert.equal((await check([],{signal:leaving.signal},0)).name,'AbortError');
+console.log('PASS: an abandoned page does not start or retry its read');

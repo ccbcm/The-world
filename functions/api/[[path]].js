@@ -13,9 +13,11 @@ async function spaces(db) {
 }
 async function avatarTable(db){await db.prepare('CREATE TABLE IF NOT EXISTS avatars (user_id TEXT PRIMARY KEY REFERENCES users(id), image TEXT NOT NULL)').bind().run();}
 async function profileFor(db,user) {
-  await avatarTable(db);const custom=await db.prepare('SELECT image FROM avatars WHERE user_id=?').bind(user.id).first();
-  const p=await db.prepare('SELECT nickname,bio,avatar FROM profiles WHERE user_id=?').bind(user.id).first();
-  return {login:user.login,name:p?.nickname||user.name,bio:p?.bio||'',avatar:p?.avatar||'github',avatarUrl:custom?.image||(/^[0-9]+$/.test(user.id)?'https://avatars.githubusercontent.com/u/'+user.id+'?s=160':null),customAvatar:!!custom};
+  const p=await withSchema(()=>db.prepare(`SELECT p.nickname,p.bio,p.avatar,a.image
+    FROM users u LEFT JOIN profiles p ON p.user_id=u.id
+    LEFT JOIN avatars a ON a.user_id=u.id WHERE u.id=?`).bind(user.id).first(),
+    async()=>{await spaces(db);await avatarTable(db);});
+  return {login:user.login,name:p?.nickname||user.name,bio:p?.bio||'',avatar:p?.avatar||'github',avatarUrl:p?.image||(/^[0-9]+$/.test(user.id)?'https://avatars.githubusercontent.com/u/'+user.id+'?s=160':null),customAvatar:!!p?.image};
 }
 async function bodyJSON(request) {
   if(!request.headers.get('Content-Type')?.startsWith('application/json'))return null;
@@ -156,14 +158,14 @@ async function streamMedia(request,bucket,row,key,published){
 }
 async function readPublished(request,env,id,action){
  const db=env.DB;
- const row=await withSchema(()=>db.prepare(`SELECT v.id,v.user_id,v.size,v.sha256,
+ const row=await withSchema(()=>db.prepare(`SELECT v.id,v.user_id,v.size,v.sha256,v.title,
    COALESCE(m.mime,'video/mp4') AS mime,c.version,
    CASE WHEN c.version IS NULL AND ?='cover' THEN v.poster END AS legacy
    FROM creator_videos v LEFT JOIN wallpaper_media m ON m.id=v.id
    LEFT JOIN wallpaper_covers c ON c.id=v.id
    WHERE v.id=? AND v.state='published'`).bind(action,id).first(),()=>videoTable(db));
  if(!row)return json({error:'作品尚未公开或已下架。'},404);
- if(action==='manifest')return json({size:row.size,sha256:row.sha256,mime:row.mime});
+ if(action==='manifest')return json({size:row.size,sha256:row.sha256,mime:row.mime,title:row.title});
  const bucket=env.CREATOR_ASSETS;
  if(!bucket)return json({error:'文件存储暂时不可用。'},503);
  // Validate publication and the active version before any conditional response.
@@ -184,10 +186,12 @@ async function readPublished(request,env,id,action){
  return streamMedia(request,bucket,row,streamMediaKey(row),true);
 }
 async function handleVideos(request,env,user,path){
- await videoTable(env.DB);await reviewTable(env.DB);const db=env.DB,bucket=env.CREATOR_ASSETS;
+ const db=env.DB,bucket=env.CREATOR_ASSETS;
+ const init=async()=>{await videoTable(db);await reviewTable(db);};
+ if(path!=='/api/videos'||request.method!=='GET')await init();
  if(!bucket)return json({error:'文件存储暂时不可用。'},503);
  if(path==='/api/videos'){
-  if(request.method==='GET'){const items=(await db.prepare('SELECT id,title,description,size,sha256,poster,state,created_at,COALESCE((SELECT mime FROM wallpaper_media WHERE id=creator_videos.id),\'video/mp4\') AS mime,(SELECT reason FROM video_reviews WHERE video_id=creator_videos.id) AS review_reason FROM creator_videos WHERE user_id=? ORDER BY created_at DESC').bind(user.id).all()).results;return json({items,limits:{file:VIDEO_MAX}});}
+  if(request.method==='GET'){const items=(await withSchema(()=>db.prepare('SELECT id,title,description,size,sha256,poster,state,created_at,COALESCE((SELECT mime FROM wallpaper_media WHERE id=creator_videos.id),\'video/mp4\') AS mime,(SELECT reason FROM video_reviews WHERE video_id=creator_videos.id) AS review_reason FROM creator_videos WHERE user_id=? ORDER BY created_at DESC').bind(user.id).all(),init)).results;return json({items,limits:{file:VIDEO_MAX}});}
   if(request.method==='POST'){
    const b=await videoJSON(request);if(!b||typeof b.title!=='string'||!b.title.trim()||b.title.length>100||!Number.isSafeInteger(b.size)||b.size<32||b.size>VIDEO_MAX||!['video/mp4','video/quicktime','video/webm','video/x-matroska','image/png','image/jpeg'].includes(b.mime||'video/mp4')||! /^[a-f0-9]{64}$/.test(b.sha256||''))return json({error:'请选择 200 MB 以内的 MP4、MOV、WebM、MKV、PNG 或 JPG，并填写标题。'},400);
    const poster=typeof b.poster==='string'?b.poster:'';if(poster.length>60000||poster&&!/^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/=]+$/.test(poster))return json({error:'封面无效。'},400);
@@ -467,7 +471,7 @@ export async function onRequest({request,env}) {
       if(!/^[a-zA-Z0-9-]{1,39}$/.test(login))return json({error:'找不到这位创作者。'},404);
       const person=await env.DB.prepare('SELECT id,login,name FROM users WHERE lower(login)=lower(?)').bind(login).first();
       if(!person)return json({error:'找不到这位创作者。'},404);
-      await spaces(env.DB);return json({profile:await profileFor(env.DB,person)});
+      return json({profile:await profileFor(env.DB,person)});
     }
     const user=await current(request,env.DB);if(!user)return json({error:'请先登录 GitHub。'},401);
     if(path==='/api/creator-application'||path==='/api/creator-applications'||path.startsWith('/api/creator-applications/'))return await creatorPermissions(request,env,user,path);
@@ -518,7 +522,7 @@ export async function onRequest({request,env}) {
       await avatarTable(env.DB);await env.DB.prepare('INSERT INTO avatars(user_id,image) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET image=excluded.image').bind(user.id,image).run();return json({ok:true});
     }
     if(path==='/api/profile'||path==='/api/favorites') {
-      await spaces(env.DB);
+      if(request.method!=='GET')await spaces(env.DB);
       if(path==='/api/profile') {
         if(request.method==='GET')return json({profile:await profileFor(env.DB,user)});
         if(request.method==='PUT') {
@@ -528,7 +532,7 @@ export async function onRequest({request,env}) {
           return json({profile:await profileFor(env.DB,user)});
         }
       } else {
-        if(request.method==='GET')return json({items:(await env.DB.prepare('SELECT work_id AS id,created_at AS date FROM favorites WHERE user_id=? ORDER BY created_at DESC').bind(user.id).all()).results});
+        if(request.method==='GET')return json({items:(await withSchema(()=>env.DB.prepare('SELECT work_id AS id,created_at AS date FROM favorites WHERE user_id=? ORDER BY created_at DESC').bind(user.id).all(),()=>spaces(env.DB))).results});
         if(['POST','DELETE'].includes(request.method)) {
           const b=await bodyJSON(request);
           if(!b||typeof b.id!=='string'||!/^[a-z0-9-]{1,64}$/.test(b.id)||(request.method==='POST'&&!ids.has(b.id)&&!await isPublished(env.DB,b.id)))return json({error:'找不到这件作品。'},400);

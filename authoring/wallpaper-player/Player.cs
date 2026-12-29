@@ -21,7 +21,7 @@ using Forms=System.Windows.Forms;
 
 namespace Ccbcm {
  public class Config { public string LastFile=""; public bool PauseCovered=true; public bool PauseBattery=true; }
- public class RemoteWallpaper { public string sha256; public long size; public string mime; }
+ public class RemoteWallpaper { public string title; public string sha256; public long size; public string mime; }
  public class Package { public string video; }
  public class Native {
   public delegate bool EnumProc(IntPtr h,IntPtr l);
@@ -68,7 +68,7 @@ namespace Ccbcm {
   }
  }
  public class Surface:Forms.Form { protected override bool ShowWithoutActivation {get{return true;}} }
- public class Player:Application {
+ public partial class Player:Application {
   static string Dir=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CCBCM","Wallpaper");
   static string Settings=Path.Combine(Dir,"settings.json"),Sid=WindowsIdentity.GetCurrent().User.Value,Pipe="CCBCM.Wallpaper."+Sid;
   Config config=new Config();Surface wallpaper;Window settingsWindow;VlcPlayer media;Forms.NotifyIcon tray;DispatcherTimer timer;IntPtr hwnd,parent;
@@ -99,10 +99,10 @@ namespace Ccbcm {
   }
   void Init(string arg){
    ShutdownMode=ShutdownMode.OnExplicitShutdown;try{if(File.Exists(Settings))config=Json.Deserialize<Config>(File.ReadAllText(Settings))??new Config();}catch{Log("settings reset");}
-   var menu=new Forms.ContextMenuStrip();menu.Items.Add("选择壁纸…",null,delegate{Pick();});menu.Items.Add("暂停 / 继续",null,delegate{manual=!manual;Update();});menu.Items.Add("打开壁纸管理",null,delegate{ShowSettings();});menu.Items.Add("打开官网",null,delegate{Website();});menu.Items.Add("退出",null,delegate{Shutdown();});
+   var menu=new Forms.ContextMenuStrip();menu.Items.Add("选择壁纸…",null,delegate{Pick();});menu.Items.Add("暂停 / 继续",null,delegate{manual=!manual;Update();});transferItem=menu.Items.Add("查看下载进度",null,delegate{ShowProgress();});transferItem.Enabled=false;menu.Items.Add("打开壁纸管理",null,delegate{ShowSettings();});menu.Items.Add("打开官网",null,delegate{Website();});menu.Items.Add("退出",null,delegate{Shutdown();});
    using(var stream=typeof(Player).Assembly.GetManifestResourceStream("tray.ico"))
    using(var icon=new System.Drawing.Icon(stream,Forms.SystemInformation.SmallIconSize))
-    tray=new Forms.NotifyIcon{Icon=(System.Drawing.Icon)icon.Clone(),Text="CCBCM 动态壁纸 · 单击打开",ContextMenuStrip=menu,Visible=!test};tray.MouseClick+=delegate(object o,Forms.MouseEventArgs e){if(e.Button==Forms.MouseButtons.Left)ShowSettings();};
+    tray=new Forms.NotifyIcon{Icon=(System.Drawing.Icon)icon.Clone(),Text="CCBCM 动态壁纸 · 单击打开",ContextMenuStrip=menu,Visible=!test};tray.MouseClick+=delegate(object o,Forms.MouseEventArgs e){if(e.Button==Forms.MouseButtons.Left){if(panel!=null)ShowProgress();else ShowSettings();}};
    wallpaper=new Surface{Text="CCBCM Wallpaper Surface",FormBorderStyle=Forms.FormBorderStyle.None,ShowInTaskbar=false,BackColor=System.Drawing.Color.Black,Width=960,Height=540};
    media=new VlcPlayer();wallpaper.Controls.Add(media);
    media.MediaOpened+=delegate{opened=true;failed=false;openedMs=switchWatch.Elapsed.TotalMilliseconds;Log("media_open_ms="+openedMs.ToString("F1")+" process_ready_ms="+launch.ElapsedMilliseconds);if(resume>TimeSpan.Zero){media.Position=resume;resume=TimeSpan.Zero;}if(paused)media.Pause();else if(!wallpaper.Visible){wallpaper.Show();FixComposition();}};
@@ -127,6 +127,7 @@ namespace Ccbcm {
   void CancelPending(){
    remoteGeneration++;
    if(pending!=null){pending.Cancel();pending=null;}
+   EndProgress();
   }
   static string Hex(byte[] bytes){return BitConverter.ToString(bytes).Replace("-","").ToLowerInvariant();}
   static string DigestFile(string file){
@@ -144,7 +145,7 @@ namespace Ccbcm {
   }
   static HttpWebRequest Request(string url){
    var r=(HttpWebRequest)WebRequest.Create(url);
-   r.AllowAutoRedirect=false;r.Timeout=30000;r.ReadWriteTimeout=30000;r.UserAgent="CCBCM-Wallpaper/5";
+   r.AllowAutoRedirect=false;r.Timeout=30000;r.ReadWriteTimeout=30000;r.UserAgent="CCBCM-Wallpaper/6";
    r.CachePolicy=new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.BypassCache);
    return r;
   }
@@ -169,81 +170,6 @@ namespace Ccbcm {
     return info;
    }
   }
-  public static string CacheRemote(string id){return CacheRemote(id,CancellationToken.None);}
-  static string CacheRemote(string id,CancellationToken token){
-   if(!Regex.IsMatch(id,@"\A(?:[a-f0-9]{64}|cat|lines|caffeine|tux)\z"))throw new Exception("壁纸链接无效。");
-   ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
-   bool bundled=id.Length!=64;
-   string root="https://ccbcm.net/api/published-videos/"+id,cache=Path.Combine(Dir,"Cache");
-   Directory.CreateDirectory(cache);
-   string candidate=null,digest=null;
-   foreach(string ext in new[]{".mp4",".jpg",".png",".mov",".webm",".mkv"}){
-    var f=new FileInfo(Path.Combine(cache,id+ext));
-    if(f.Exists&&f.Length>=32&&f.Length<=200*1024*1024){
-     candidate=f.FullName;digest=DigestFile(candidate);break;
-    }
-   }
-   token.ThrowIfCancellationRequested();
-   // Bundled PNGs use static hosting. Uploaded media carries the digest on
-   // the same response, after the server has checked publication status.
-   RemoteWallpaper meta=bundled?Manifest(root+"/manifest",token):null;
-   if(bundled&&candidate!=null&&candidate.EndsWith(".png")&&meta.sha256==digest&&new FileInfo(candidate).Length==meta.size)return candidate;
-   var request=Request(bundled?"https://ccbcm.net/gallery/media/"+id+".png":root+"/content");
-   if(!bundled&&digest!=null)request.Headers[HttpRequestHeader.IfNoneMatch]="\""+digest+"\"";
-   using(token.Register(request.Abort))
-   using(var response=GetResponse(request)){
-    if(response.StatusCode==HttpStatusCode.NotModified){
-     if(digest!=null&&response.Headers["X-CCBCM-SHA256"]==digest&&
-        Path.GetExtension(candidate)==Extension(response.Headers["X-CCBCM-Mime"]))return candidate;
-     throw new Exception("壁纸缓存校验失败。");
-    }
-    if(response.StatusCode!=HttpStatusCode.OK)throw new Exception("壁纸响应不完整。");
-    string mime=response.ContentType.Split(';')[0].Trim();
-    if(!bundled){
-     long size;
-     if(long.TryParse(response.Headers["X-CCBCM-Size"],out size))
-      meta=new RemoteWallpaper{size=size,sha256=response.Headers["X-CCBCM-SHA256"],mime=mime};
-     else meta=Manifest(root+"/manifest",token);
-    }
-    if(meta.size<32||meta.size>200*1024*1024||!Regex.IsMatch(meta.sha256??"",@"\A[a-f0-9]{64}\z"))throw new Exception("壁纸信息无效。");
-    if(mime!=(meta.mime??(bundled?"image/png":"video/mp4")))throw new Exception("壁纸格式不支持。");
-    string file=Path.Combine(cache,id+Extension(mime)),temp=file+"."+Guid.NewGuid().ToString("N")+".part";
-    try{
-     using(var input=response.GetResponseStream())
-     using(var output=new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None,131072,FileOptions.SequentialScan))
-     using(var sha=new SHA256Cng()){
-      byte[] buffer=new byte[131072];long total=0;int n;
-      while((n=input.Read(buffer,0,buffer.Length))>0){
-       token.ThrowIfCancellationRequested();total+=n;
-       if(total>meta.size)throw new Exception("壁纸大小不符。");
-       sha.TransformBlock(buffer,0,n,null,0);output.Write(buffer,0,n);
-      }
-      sha.TransformFinalBlock(buffer,0,0);
-      if(total!=meta.size||Hex(sha.Hash)!=meta.sha256)throw new Exception("壁纸完整性校验失败。");
-     }
-     token.ThrowIfCancellationRequested();
-     if(File.Exists(file))File.Replace(temp,file,null);else File.Move(temp,file);
-     return file;
-    }finally{if(File.Exists(temp))File.Delete(temp);}
-   }
-  }
-  async void ApplyRemote(string input){
-   CancelPending();int generation=remoteGeneration;
-   var job=new CancellationTokenSource();pending=job;
-   var clock=Stopwatch.StartNew();
-   try{
-    string id=input.Substring("ccbcm-wallpaper://apply/".Length).TrimEnd('/');
-    var prepare=Task.Run(()=>CacheRemote(id,job.Token));
-    if(await Task.WhenAny(prepare,Task.Delay(650))!=prepare&&generation==remoteGeneration){
-     tray.BalloonTipTitle="CCBCM";tray.BalloonTipText="正在准备壁纸，完成后自动应用。";tray.ShowBalloonTip(3000);
-    }
-    string file=await prepare;
-    if(generation!=remoteGeneration)return;
-    pending=null;Log("remote_ready_ms="+clock.ElapsedMilliseconds);Open(file);
-   }catch(Exception e){
-    if(generation==remoteGeneration){Log("remote_failed="+e.Message);Forms.MessageBox.Show("壁纸暂时无法使用，请确认作品仍已上架并检查网络。\n"+e.Message,"CCBCM");}
-   }finally{if(pending==job)pending=null;job.Dispose();}
-  }
   void Update(){if(path==""){if(status!=null&&File.Exists(config.LastFile)&&Regex.IsMatch(Path.GetExtension(config.LastFile),@"^\.(png|jpg|jpeg)$",RegexOptions.IgnoreCase))status.Text="静态壁纸已应用";return;}if(failed){if(status!=null)status.Text=reason;return;}bool battery=config.PauseBattery&&Forms.SystemInformation.PowerStatus.PowerLineStatus==Forms.PowerLineStatus.Offline;bool covered=!test&&DateTime.UtcNow>previewUntil&&config.PauseCovered&&Native.Covered(hwnd);bool stop=manual||locked||battery||covered;
    reason=manual?"已暂停":locked?"锁屏暂停":battery?"电池模式暂停":covered?"桌面被遮挡，已暂停":"正在播放";
    if(!test&&!Native.IsWindow(parent)){media.Pause();wallpaper.Hide();reason="桌面已重启，请重新选择壁纸";stop=true;}
@@ -262,7 +188,7 @@ namespace Ccbcm {
   Button ActionButton(string text,Action action){var b=new Button{Content=text,Padding=new Thickness(14,11,14,11),Margin=new Thickness(0,0,0,10),Background=new SolidColorBrush(Color.FromRgb(211,194,247)),Foreground=new SolidColorBrush(Color.FromRgb(35,30,47)),BorderThickness=new Thickness(0)};var border=new FrameworkElementFactory(typeof(Border));border.SetValue(Border.CornerRadiusProperty,new CornerRadius(15));border.SetBinding(Border.BackgroundProperty,new System.Windows.Data.Binding("Background"){RelativeSource=new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)});var content=new FrameworkElementFactory(typeof(ContentPresenter));content.SetValue(FrameworkElement.MarginProperty,new Thickness(14,11,14,11));content.SetValue(FrameworkElement.HorizontalAlignmentProperty,HorizontalAlignment.Center);border.AppendChild(content);b.Template=new ControlTemplate(typeof(Button)){VisualTree=border};b.Click+=delegate{action();};return b;}
   void ShowSettings(){if(settingsWindow!=null){settingsWindow.WindowState=WindowState.Normal;settingsWindow.Activate();return;}settingsWindow=new Window{Title="CCBCM",Icon=System.Windows.Interop.Imaging.CreateBitmapSourceFromHIcon(tray.Icon.Handle,Int32Rect.Empty,System.Windows.Media.Imaging.BitmapSizeOptions.FromEmptyOptions()),Width=530,Height=530,ResizeMode=ResizeMode.CanMinimize,WindowStartupLocation=WindowStartupLocation.CenterScreen,Background=new SolidColorBrush(Color.FromRgb(27,27,34)),Foreground=Brushes.White};var panel=new StackPanel{Margin=new Thickness(28)};var heading=new StackPanel{Orientation=Orientation.Horizontal,Margin=new Thickness(0,0,0,14)};heading.Children.Add(new TextBlock{Text="CCBCM",FontSize=25});var site=new Button{Content="ccbcm.net ↗",Background=Brushes.Transparent,Foreground=Brushes.LightSteelBlue,BorderThickness=new Thickness(0),Margin=new Thickness(15,0,0,0)};site.Click+=delegate{Website();};heading.Children.Add(site);panel.Children.Add(heading);status=new TextBlock{Text="还没有选择壁纸",TextWrapping=TextWrapping.Wrap,Margin=new Thickness(0,0,0,18)};panel.Children.Add(status);
    panel.Children.Add(ActionButton("选择壁纸",Pick));
-   panel.Children.Add(ActionButton("检查更新 · 0.5.0",delegate{Updates.Check();}));
+   panel.Children.Add(ActionButton("检查更新 · 0.6.0",delegate{Updates.Check();}));
    panel.Children.Add(ActionButton("暂停 / 继续",delegate{manual=!manual;Update();}));
    AddCheck(panel,"开机时自动播放",StartupEnabled(),StartupSet);AddCheck(panel,"桌面被遮住时暂停",config.PauseCovered,delegate(bool b){config.PauseCovered=b;Save();Update();});AddCheck(panel,"使用电池时暂停",config.PauseBattery,delegate(bool b){config.PauseBattery=b;Save();Update();});
    panel.Children.Add(new TextBlock{Text="关闭窗口后仍在托盘运行。\n随时从桌面的「CCBCM」、开始菜单，\n或右下角托盘图标重新打开。",TextWrapping=TextWrapping.Wrap,Foreground=Brushes.LightGray,Margin=new Thickness(0,14,0,14)});

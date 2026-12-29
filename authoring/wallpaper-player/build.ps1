@@ -4,6 +4,8 @@ $refs=@('System.dll','System.Core.dll','System.Drawing.dll','System.Windows.Form
 $argsList=@('/nologo','/win32manifest:app.manifest','/win32icon:ccbcm.ico','/resource:ccbcm.ico,tray.ico','/target:winexe','/platform:x64','/optimize+','/out:CCBCMWallpaper.exe')
 foreach($r in $refs){$argsList+='/reference:'+(Join-Path $framework $r)}
 $argsList+='Player.cs'
+$argsList+='Downloads.cs'
+$argsList+='DownloadPanel.cs'
 $argsList+='VlcPlayer.cs'
 $argsList+='Updates.cs'
 & (Join-Path $framework 'csc.exe') @argsList

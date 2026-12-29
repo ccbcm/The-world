@@ -21,6 +21,8 @@ export async function testCovers({env,req,sql,digest,A,B,onRequest}){
  const catalog=await (await req('published-videos')).json(),work=catalog.items.find(v=>v.id===id);assert.equal(work.width,1280);assert.equal(work.height,720);assert.ok(work.poster.startsWith('/api/published-videos/'));
  assert.equal(digest(Buffer.from(await (await req('published-videos/'+id+'/cover')).arrayBuffer())),digest(bytes));
  const media=(action,headers={})=>onRequest({env,request:new Request('https://ccbcm.net/api/published-videos/'+id+'/'+action,{headers})});
+ const manifest=await (await media('manifest')).json();
+ assert.equal(manifest.title,work.title);
  const grid=await (await req('published-videos?view=grid')).json();
  assert.ok(grid.items.some(item=>item.id===id&&item.poster===work.poster));
  assert.ok(Array.isArray(grid.ranking));
@@ -36,6 +38,7 @@ export async function testCovers({env,req,sql,digest,A,B,onRequest}){
  assert.equal((await media('content',{Range:'bytes='+bytes.length+'-'})).status,416);
  const range=await media('content',{Range:'bytes=0-99'});
  assert.equal(range.status,206);
+ assert.equal(range.headers.get('X-CCBCM-SHA256'),manifest.sha256);
  assert.equal(range.headers.get('Content-Range'),'bytes 0-99/'+bytes.length);
  assert.equal((await req('videos/'+id+'/unlist','POST',A)).status,200);
  assert.equal((await req('published-videos/'+id+'/cover')).status,404);
