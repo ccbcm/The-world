@@ -16,7 +16,20 @@ export function startHero(host,works,ranking,{image,escape}){
  const canPlay=()=>!dead&&!paused&&!document.hidden&&visible&&!document.querySelector('dialog[open]');
  function release(){if(video&&open.contains(video)){video.pause();video.removeAttribute('src');video.load();video=null;}}
  function schedule(){clearTimeout(timer);if(canPlay()&&!hover&&!focused&&list.length>1)timer=setTimeout(()=>show(index+1),12000);}
- function sync(){if(video&&!open.contains(video)){clearTimeout(timer);return;}if(canPlay()){video?.play().catch(()=>{});}else video?.pause();schedule();}
+ function sync(){
+  if(video&&!open.contains(video)){clearTimeout(timer);return;}
+  if(canPlay()){
+   if(video&&!video.hasAttribute('src'))video.src=list[index].video;
+   video?.play().catch(()=>{});
+  }else if(video){
+   video.pause();
+   // A pending background 4K stream must not compete with the chosen work.
+   if(video.readyState<2&&video.networkState===2&&document.querySelector('#detail[open] video')){
+    video.removeAttribute('src');video.load();
+   }
+  }
+  schedule();
+ }
  function show(next){release();index=(next+list.length)%list.length;const w=list[index];open.dataset.work=w.id;open.setAttribute('aria-label','查看 '+w.name);
   open.innerHTML=`<img fetchpriority="high" src="${image(w)}" alt="${escape(w.name)}" width="1400" height="850"><div class="hero-label"><div><strong title="${escape(w.name)}">${escape(w.name)}</strong><small>${escape(w.ownerLogin||'CCBCM')} · 动态壁纸</small></div></div>`;
   counter.textContent=`${index+1} / ${list.length}`;video=document.createElement('video');video.className='hero-video';video.muted=true;video.defaultMuted=true;video.playsInline=true;video.loop=true;video.preload='none';video.setAttribute('aria-hidden','true');video.poster=image(w);video.src=w.video;open.prepend(video);

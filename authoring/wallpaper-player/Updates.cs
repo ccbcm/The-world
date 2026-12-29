@@ -10,11 +10,11 @@ using System.Web.Script.Serialization;
 using System.Windows.Forms;
 [assembly: AssemblyTitle("CCBCM")]
 [assembly: AssemblyProduct("CCBCM")]
-[assembly: AssemblyFileVersion("0.4.0.0")]
-[assembly: AssemblyVersion("0.4.0.0")]
+[assembly: AssemblyFileVersion("0.5.0.0")]
+[assembly: AssemblyVersion("0.5.0.0")]
 namespace Ccbcm {
  static class Updates {
-  const int Current=4;static bool busy;
+  const int Current=5;static bool busy;
   public class Release {public int versionCode;public string version,url,sha256;public long size;}
   public class Manifest {public Release windows;}
   static HttpWebResponse Request(string url){ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;var r=(HttpWebRequest)WebRequest.Create(url);r.AllowAutoRedirect=false;r.Timeout=30000;r.ReadWriteTimeout=30000;r.CachePolicy=new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);return (HttpWebResponse)r.GetResponse();}
@@ -32,7 +32,7 @@ namespace Ccbcm {
    }finally{if(File.Exists(part))File.Delete(part);}
   }
   public static async void Check(){if(busy)return;busy=true;
-   try{var release=await Task.Run(()=>Latest());if(release.versionCode<=Current){MessageBox.Show("已经是最新版本 0.4.0。","CCBCM");return;}
+   try{var release=await Task.Run(()=>Latest());if(release.versionCode<=Current){MessageBox.Show("已经是最新版本 0.5.0。","CCBCM");return;}
     if(MessageBox.Show("发现新版本 "+release.version+"，现在下载并打开安装程序？现有设置会保留。","CCBCM",MessageBoxButtons.YesNo)!=DialogResult.Yes)return;
     string file=await Task.Run(()=>Download(release));Process.Start(new ProcessStartInfo(file){UseShellExecute=true});
    }catch(Exception e){MessageBox.Show("更新未完成："+e.Message,"CCBCM");}finally{busy=false;}

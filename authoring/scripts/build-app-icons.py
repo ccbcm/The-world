@@ -1,4 +1,4 @@
-"""Rasterize the existing website mark into launcher/Windows icon sizes."""
+"""Rasterize the existing website mark into Android launcher icon sizes."""
 from PIL import Image, ImageDraw
 from pathlib import Path
 import math
@@ -16,7 +16,7 @@ for x,y in [(21,12),(21,24)]:
 d.polygon([point(x,y) for x,y in [(24,3),(26,8),(31,10),(26,12),(24,17),(22,12),(17,10),(22,8)]],fill='#272034')
 brand=root/'gallery'/'brand';brand.mkdir(exist_ok=True)
 im.resize((512,512),Image.Resampling.LANCZOS).save(brand/'ccbcm.png')
-im.save(root/'authoring'/'wallpaper-player'/'ccbcm.ico',sizes=[(16,16),(24,24),(32,32),(48,48),(64,64),(128,128),(256,256)])
+# Windows tray and installer use the approved site mark via build-windows-icon.mjs.
 res=root/'mobile'/'android'/'app'/'src'/'main'/'res'
 for density,n in [('mdpi',48),('hdpi',72),('xhdpi',96),('xxhdpi',144),('xxxhdpi',192)]:
     folder=res/('mipmap-'+density);folder.mkdir(exist_ok=True)

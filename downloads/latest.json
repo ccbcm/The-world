@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generatedAt": "2026-09-23T04:04:14.140Z",
+  "generatedAt": "2026-12-29T17:03:00.955Z",
   "android": {
     "version": "0.4",
     "versionCode": 4,
@@ -9,10 +9,10 @@
     "sha256": "e8ba4f6a8e046909b4e7b528d5dc323adb9b0f65e0a11c6a07c39606bcecfdf3"
   },
   "windows": {
-    "version": "0.4.0",
-    "versionCode": 4,
-    "url": "https://ccbcm.net/downloads/releases/CCBCM-Windows-0.4.0.exe",
-    "size": 521728,
-    "sha256": "4f12f72bb5734534419db0513f1ccd84c07767c82a868cb8055c1a9dfbe81a31"
+    "version": "0.5.0",
+    "versionCode": 5,
+    "url": "https://ccbcm.net/downloads/releases/CCBCM-Windows-0.5.0.exe",
+    "size": 916992,
+    "sha256": "e5fd1d7ca6e289b7d62b39866bd40ba9c4228c12eef66136cf569b4748909759"
   }
 }

@@ -6,12 +6,12 @@ let catalogReady=false,heroTemplate='';
 function refreshDiscovery(){
  const host=document.querySelector('.hero-art');
  if(route!=='discover'||!host)return;
- renderGrid();
- if(!catalogReady)return;
+ if(!catalogReady){renderGrid();return;}
  stopHero();
  host.innerHTML=heroTemplate;
  const portrait=mobileLayout();
  stopHero=startHero(host,works.filter(w=>portraitWork(w)===portrait),discoveryRanking,{image,escape});
+ renderGrid();
 }
 matchMedia('(max-width:700px)').addEventListener('change',()=>{
  if(route==='downloads')paintLibrary();
@@ -29,10 +29,29 @@ const image=w=>w.poster||'/gallery/media/'+w.cover;
 const escape=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function toast(s){let el=document.querySelector('#toast');el.textContent=s;el.classList.add('show');clearTimeout(toastTimer);toastTimer=setTimeout(()=>el.classList.remove('show'),2200)}
 function heart(w){return `<button class="heart ${saved.has(w.id)?'selected':''}" ${favoriteJobs.has(w.id)?'disabled aria-busy="true"':''} data-save="${w.id}" aria-label="${saved.has(w.id)?'取消收藏':'收藏'} ${escape(w.name)}" aria-pressed="${saved.has(w.id)}">${saved.has(w.id)?'♥':'♡'}</button>`}
-function card(w,index){const author=w.ownerLogin||(creators[w.author]?.name||'作者')+(w.author==='ccbcm'?'':' · 开源精选'),href=w.uploaded?'#people/'+encodeURIComponent(w.ownerLogin):'#creator/'+w.author;return `<article class="card catalog-card"><button class="cover" data-work="${w.id}" aria-label="查看 ${escape(w.name)}"><img src="${image(w)}" alt="${escape(w.name)}" loading="${index<4?'eager':'lazy'}" decoding="async" width="600" height="375"><span class="badge">${escape(w.type)}</span></button><div class="card-info"><div class="card-text"><h3 title="${escape(w.name)}">${escape(w.name)}</h3><a class="author" title="${escape(author)}" href="${href}">${escape(author)}</a></div>${heart(w)}</div></article>`}
+// Native lazy loading can fetch several screens of covers on fast networks.
+const nearGrid=typeof IntersectionObserver==='undefined'?null:new IntersectionObserver(entries=>{
+ for(const {target,isIntersecting} of entries){
+  if(!isIntersecting||!target.isConnected)continue;
+  nearGrid.unobserve(target);
+  if(target.dataset.src){target.src=target.dataset.src;delete target.dataset.src;}
+ }
+},{rootMargin:'120px 0px'});
+const builtinArt=typeof __CARD_ART__!=='undefined'?__CARD_ART__:{};
+function cardImage(w){
+ if(w.id===document.querySelector('.hero-open')?.dataset.work)return image(w);
+ return w.thumbnail||builtinArt[w.id]||image(w);
+}
+function card(w,index,grid=false){
+ const defer=grid===true&&nearGrid&&index>=3;
+ const author=w.ownerLogin||(creators[w.author]?.name||'作者')+(w.author==='ccbcm'?'':' · 开源精选'),href=w.uploaded?'#people/'+encodeURIComponent(w.ownerLogin):'#creator/'+w.author;return `<article class="card catalog-card"><button class="cover" data-work="${w.id}" aria-label="查看 ${escape(w.name)}"><img ${defer?'data-src':'src'}="${cardImage(w)}" alt="${escape(w.name)}" loading="${index<3?'eager':'lazy'}" decoding="async" width="600" height="375"><span class="badge">${escape(w.type)}</span></button><div class="card-info"><div class="card-text"><h3 title="${escape(w.name)}">${escape(w.name)}</h3><a class="author" title="${escape(author)}" href="${href}">${escape(author)}</a></div>${heart(w)}</div></article>`}
 function toolbar(title,sub){return `<section class="intro-line"><div><h2>${title}</h2><div class="subtitle">${sub}</div></div></section><div class="toolbar-row"><div class="filters" role="group" aria-label="作品分类">${['全部','动态壁纸','静态壁纸','极简','自然'].map(f=>`<button class="chip ${filter===f?'active':''}" data-filter="${f}" aria-pressed="${filter===f}">${f}</button>`).join('')}</div><label class="search"><span aria-hidden="true">⌕</span><input id="search" aria-label="搜索作品" placeholder="搜壁纸、风格或作者" value="${escape(query)}" type="search"></label></div><section class="grid" id="grid" aria-label="作品"></section>`}
-function renderGrid(){const portrait=mobileLayout(),term=query.toLowerCase();let list=works.filter(w=>(route!=='discover'||portrait===portraitWork(w))&&(route!=='wallpapers'||w.type!=='互动作品')&&(route!=='saved'||saved.has(w.id))&&(!route.startsWith('creator/')||w.author===route.split('/')[1])&&(filter==='全部'||w.type===filter||w.tag===filter)&&(`${w.name} ${w.ownerLogin||creators[w.author]?.name||''} ${w.tag} ${w.original}`).toLowerCase().includes(term));if(route==='discover')list=discoveryOrder(list,discoveryRanking);document.querySelector('#grid').innerHTML=list.length?list.map(card).join(''):`<div class="empty">${route==='saved'?'还没有收藏。遇到喜欢的作品，点一下 ♡ 就能留在这里。':'没有找到合适的作品，换个词试试。'}</div>`}
-function render(){stopHero();stopHero=()=>{};route=location.hash.slice(1)||'discover';if(route==='wallpapers'){location.hash='discover';return;}filter='全部';query='';if(dialog.open){releasePreview();dialog.close();}document.querySelectorAll('[data-nav]').forEach(a=>a.classList.toggle('active',a.dataset.nav===route||route.startsWith('creator/')&&a.dataset.nav==='creators'));
+function renderGrid(){const portrait=mobileLayout(),term=query.toLowerCase();let list=works.filter(w=>(route!=='discover'||portrait===portraitWork(w))&&(route!=='wallpapers'||w.type!=='互动作品')&&(route!=='saved'||saved.has(w.id))&&(!route.startsWith('creator/')||w.author===route.split('/')[1])&&(filter==='全部'||w.type===filter||w.tag===filter)&&(`${w.name} ${w.ownerLogin||creators[w.author]?.name||''} ${w.tag} ${w.original}`).toLowerCase().includes(term));if(route==='discover')list=discoveryOrder(list,discoveryRanking);const grid=document.querySelector('#grid');
+ nearGrid?.disconnect();
+ grid.innerHTML=list.length?list.map((w,i)=>card(w,i,true)).join(''):`<div class="empty">${route==='saved'?'还没有收藏。遇到喜欢的作品，点一下 ♡ 就能留在这里。':'没有找到合适的作品，换个词试试。'}</div>`;
+ if(nearGrid)grid.querySelectorAll('img[data-src]').forEach(el=>nearGrid.observe(el));
+}
+function render(){nearGrid?.disconnect();stopHero();stopHero=()=>{};route=location.hash.slice(1)||'discover';if(route==='wallpapers'){location.hash='discover';return;}filter='全部';query='';if(dialog.open){releasePreview();dialog.close();}document.querySelectorAll('[data-nav]').forEach(a=>a.classList.toggle('active',a.dataset.nav===route||route.startsWith('creator/')&&a.dataset.nav==='creators'));
 document.querySelector('.account-menu').open=false;
 if(route==='creator-review'){renderCreatorReview();return;}
 if(route==='reports'){renderReports();return;}
@@ -233,8 +252,22 @@ async function loadPublished(){try{const [{items,ranking},legacyCovers]=await Pr
  typeof __HD_INDEX__!=='undefined'?__HD_INDEX__:fetch('/gallery/media/hd/index.json').then(r=>r.ok?r.json():{}).catch(()=>({}))
 ]);
 if(Array.isArray(ranking))discoveryRanking=ranking;
-document.querySelector('#connection-status')?.remove();for(let i=works.length-1;i>=0;i--)if(works[i].uploaded)works.splice(i,1);for(const v of items)works.push({id:v.id,name:v.title,text:v.description,poster:v.poster?.includes('/cover?v=')?v.poster:(legacyCovers[v.id]?.poster||v.poster),width:v.width||legacyCovers[v.id]?.width,height:v.height||legacyCovers[v.id]?.height,cover:'blue.jpg',ownerLogin:v.login,author:'account:'+v.login,mime:v.mime||'video/mp4',type:v.mime?.startsWith('image/')?'静态壁纸':'动态壁纸',tag:v.mime?.startsWith('image/')?'图片':'视频',original:v.login,uploaded:true,content:'/api/published-videos/'+v.id+'/content',video:v.mime?.startsWith('image/')?null:'/api/published-videos/'+v.id+'/content'});}catch(e){toast('公开作品暂时无法读取，可在页面内重试。');document.querySelector('#connection-status')?.remove();const status=document.createElement('div');status.id='connection-status';status.className='empty';status.innerHTML='部分作品暂未加载 <button class="pill secondary" data-catalog-retry>重试</button>';app.before(status);}}
-function openUploaded(w){document.querySelector('#detail-body').innerHTML=`<div class="detail-cover">${wallpaperPreview({mime:w.mime,title:w.name,poster:image(w)},w.content)}</div><div class="detail-copy"><h2>${escape(w.name)}</h2><a class="author" href="#people/${escape(w.ownerLogin)}">@${escape(w.ownerLogin)}</a><p>${escape(w.text)}</p><button class="pill" data-download="${w.id}">下载</button>${heart(w)}${w.uploaded?`<form data-report-work="${w.id}" class="report-form"><details><summary>举报作品</summary><label>举报原因<textarea name="reason" maxlength="500" required></textarea></label><button class="pill secondary" type="submit">提交举报</button><p role="status"></p></details></form>`:''}</div>`;dialog.showModal();playOpenedVideo();}
+document.querySelector('#connection-status')?.remove();for(let i=works.length-1;i>=0;i--)if(works[i].uploaded)works.splice(i,1);for(const v of items)works.push({id:v.id,name:v.title,text:v.description,poster:v.poster?.includes('/cover?v=')?v.poster:(legacyCovers[v.id]?.poster||v.poster),thumbnail:v.poster?.includes('/cover?v=')?null:legacyCovers[v.id]?.thumbnail,width:v.width||legacyCovers[v.id]?.width,height:v.height||legacyCovers[v.id]?.height,cover:'blue.jpg',ownerLogin:v.login,author:'account:'+v.login,mime:v.mime||'video/mp4',type:v.mime?.startsWith('image/')?'静态壁纸':'动态壁纸',tag:v.mime?.startsWith('image/')?'图片':'视频',original:v.login,uploaded:true,content:'/api/published-videos/'+v.id+'/content',video:v.mime?.startsWith('image/')?null:'/api/published-videos/'+v.id+'/content'});}catch(e){toast('公开作品暂时无法读取，可在页面内重试。');document.querySelector('#connection-status')?.remove();const status=document.createElement('div');status.id='connection-status';status.className='empty';status.innerHTML='部分作品暂未加载 <button class="pill secondary" data-catalog-retry>重试</button>';app.before(status);}}
+function openUploaded(w){
+ const cardPoster=document.querySelector(`[data-work="${w.id}"] img`);
+ const poster=cardPoster?.naturalWidth?cardPoster.currentSrc:image(w);
+ document.querySelector('#detail-body').innerHTML=`<div class="detail-cover">${wallpaperPreview({mime:w.mime,title:w.name,poster},w.content)}</div><div class="detail-copy"><h2>${escape(w.name)}</h2><a class="author" href="#people/${escape(w.ownerLogin)}">@${escape(w.ownerLogin)}</a><p>${escape(w.text)}</p><button class="pill" data-download="${w.id}">下载</button>${heart(w)}${w.uploaded?`<form data-report-work="${w.id}" class="report-form"><details><summary>举报作品</summary><label>举报原因<textarea name="reason" maxlength="500" required></textarea></label><button class="pill secondary" type="submit">提交举报</button><p role="status"></p></details></form>`:''}</div>`;dialog.showModal();
+ const still=dialog.querySelector('.wallpaper-preview:is(img)');
+ if(still&&!still.complete){
+  const preview=new Image();preview.src=poster;preview.alt='';preview.className='wallpaper-preview';
+  preview.style.cssText='position:absolute;inset:0;pointer-events:none';
+  still.after(preview);
+  const clear=()=>preview.remove();
+  still.addEventListener('load',clear,{once:true});
+  still.addEventListener('error',clear,{once:true});
+ }
+ playOpenedVideo();
+}
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-publish-video],[data-unlist-video]');if(!b)return;b.disabled=true;try{const id=b.dataset.publishVideo||b.dataset.unlistVideo;await api('videos/'+id+(b.dataset.publishVideo?'/publish':'/unlist'),{method:'POST'});await loadPublished();if(route==='studio')await renderDrafts(document.querySelector('#personal-body'));toast(b.dataset.publishVideo?'作品已公开上架':'作品已下架');}catch(error){toast(error.message);}finally{b.disabled=false;}});
 
 async function renderReports(){app.innerHTML='<h1>用户举报</h1><div id="reports-body">正在读取…</div>';try{const {items}=await api('moderation/reports');if(route!=='reports')return;document.querySelector('#reports-body').innerHTML=items.map(r=>`<article class="draft-card"><h2>${escape(r.title||'已移除作品')}</h2><p>举报人：${escape(r.login)}</p><p>${escape(r.reason)}</p><p>${r.state==='open'?'待处理':'已处理'}</p><a href="#moderation">前往作品审核</a>${r.state==='open'?`<button class="pill secondary" data-close-report="${r.id}">标记已处理</button>`:''}</article>`).join('')||'<p>暂时没有举报。</p>';}catch(e){if(route==='reports')document.querySelector('#reports-body').textContent=e.message;}}
@@ -245,7 +278,7 @@ document.addEventListener('click',e=>{const a=e.target.closest('[data-apply-wall
 
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-remove-download]');if(!b)return;b.disabled=true;try{await api('downloads',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:b.dataset.removeDownload})});if(route==='downloads')await renderDownloads();toast(saved.has(b.dataset.removeDownload)?'下载已移除，收藏仍保留':'已移除下载');}catch(error){toast(error.message);b.disabled=false;}});
 
-function downloadCard(w,id,downloaded=true){const usable=w&&(w.video||w.type==='静态壁纸'),compatible=w&&(mobileLayout()?portraitWork(w):!portraitWork(w)),author=w?(w.ownerLogin||creators[w.author]?.name||'作者'):'作品不可用',type=w?(w.video?'视频动态壁纸':'静态壁纸'):'已下架或暂不可用';return `<article class="card download-card">${w?`<button class="cover" data-work="${w.id}" aria-label="查看 ${escape(w.name)}"><img loading="lazy" decoding="async" src="${image(w)}" alt="${escape(w.name)}" width="${w.width||600}" height="${w.height||375}"></button>`:'<div class="cover unavailable-cover">作品暂不可用</div>'}<div class="download-info"><div class="library-title"><h3 title="${escape(w?.name||'不可用作品')}">${escape(w?.name||'不可用作品')}</h3>${w?heart(w):`<button class="heart ${saved.has(id)?'selected':''}" data-save="${id}" aria-label="取消收藏" aria-pressed="${saved.has(id)}">${saved.has(id)?'♥':'♡'}</button>`}</div>${w?`<a class="author" title="${escape(author)}" href="#${w.ownerLogin?'people/'+escape(w.ownerLogin):'creator/'+w.author}">作者 · ${escape(author)}</a>`:`<span class="author">${author}</span>`}<p class="download-kind">${escape(type)}${downloaded?'':' · 未下载'}</p><div class="download-actions">${usable?(downloaded?(compatible?`<a class="pill" data-apply-wallpaper href="${mobileDevice()?'ccbcm-mobile':'ccbcm-wallpaper'}://apply/${id}">使用</a>`:''):`<button class="pill" data-download="${id}">下载</button>`):'<button class="pill" disabled>暂不可用</button>'}${downloaded?`<button class="text-button" data-remove-download="${id}">移除下载</button>`:'<span class="library-save-note">已收藏</span>'}</div></div></article>`;}
+function downloadCard(w,id,downloaded=true){const usable=w&&(w.video||w.type==='静态壁纸'),compatible=w&&(mobileLayout()?portraitWork(w):!portraitWork(w)),author=w?(w.ownerLogin||creators[w.author]?.name||'作者'):'作品不可用',type=w?(w.video?'视频动态壁纸':'静态壁纸'):'已下架或暂不可用';return `<article class="card download-card">${w?`<button class="cover" data-work="${w.id}" aria-label="查看 ${escape(w.name)}"><img loading="lazy" decoding="async" src="${cardImage(w)}" alt="${escape(w.name)}" width="${w.width||600}" height="${w.height||375}"></button>`:'<div class="cover unavailable-cover">作品暂不可用</div>'}<div class="download-info"><div class="library-title"><h3 title="${escape(w?.name||'不可用作品')}">${escape(w?.name||'不可用作品')}</h3>${w?heart(w):`<button class="heart ${saved.has(id)?'selected':''}" data-save="${id}" aria-label="取消收藏" aria-pressed="${saved.has(id)}">${saved.has(id)?'♥':'♡'}</button>`}</div>${w?`<a class="author" title="${escape(author)}" href="#${w.ownerLogin?'people/'+escape(w.ownerLogin):'creator/'+w.author}">作者 · ${escape(author)}</a>`:`<span class="author">${author}</span>`}<p class="download-kind">${escape(type)}${downloaded?'':' · 未下载'}</p><div class="download-actions">${usable?(downloaded?(compatible?`<a class="pill" data-apply-wallpaper href="${mobileDevice()?'ccbcm-mobile':'ccbcm-wallpaper'}://apply/${id}">使用</a>`:''):`<button class="pill" data-download="${id}">下载</button>`):'<button class="pill" disabled>暂不可用</button>'}${downloaded?`<button class="text-button" data-remove-download="${id}">移除下载</button>`:'<span class="library-save-note">已收藏</span>'}</div></div></article>`;}
 
 
 document.addEventListener('click',async e=>{const b=e.target.closest('[data-catalog-retry]');if(!b)return;b.disabled=true;try{await loadPublished();if(route==='discover')refreshDiscovery();else render();}finally{b.disabled=false;}});
