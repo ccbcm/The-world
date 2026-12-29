@@ -20,7 +20,26 @@ export async function testCovers({env,req,sql,digest,A,B,onRequest}){
  assert.equal((await req('videos/'+id+'/publish','POST',A)).status,200);
  const catalog=await (await req('published-videos')).json(),work=catalog.items.find(v=>v.id===id);assert.equal(work.width,1280);assert.equal(work.height,720);assert.ok(work.poster.startsWith('/api/published-videos/'));
  assert.equal(digest(Buffer.from(await (await req('published-videos/'+id+'/cover')).arrayBuffer())),digest(bytes));
+ const media=(action,headers={})=>onRequest({env,request:new Request('https://ccbcm.net/api/published-videos/'+id+'/'+action,{headers})});
+ const grid=await (await req('published-videos?view=grid')).json();
+ assert.ok(grid.items.some(item=>item.id===id&&item.poster===work.poster));
+ assert.ok(Array.isArray(grid.ranking));
+ const coverTag=(await media('cover')).headers.get('ETag');
+ assert.ok(coverTag);
+ const cachedCover={'If-None-Match':coverTag},cachedFile={'If-None-Match':'"'+digest(bytes)+'"'};
+ assert.equal((await media('cover',cachedCover)).status,304);
+ assert.equal((await media('content',cachedFile)).status,304);
+ const changed=await media('content',{'If-None-Match':'"other"'});
+ assert.equal(changed.status,200);
+ assert.equal(changed.headers.get('X-CCBCM-SHA256'),digest(bytes));
+ assert.equal(changed.headers.get('X-CCBCM-Size'),String(bytes.length));
+ assert.equal((await media('content',{Range:'bytes='+bytes.length+'-'})).status,416);
+ const range=await media('content',{Range:'bytes=0-99'});
+ assert.equal(range.status,206);
+ assert.equal(range.headers.get('Content-Range'),'bytes 0-99/'+bytes.length);
  assert.equal((await req('videos/'+id+'/unlist','POST',A)).status,200);
  assert.equal((await req('published-videos/'+id+'/cover')).status,404);
+ assert.equal((await media('cover',cachedCover)).status,404);
+ assert.equal((await media('content',cachedFile)).status,404);
  console.log('PASS: HD cover isolation, binary validation, review lock, publication metadata and unlisting');
 }

@@ -23,10 +23,10 @@ async function bodyJSON(request) {
   try{const value=JSON.parse(text);return value&&typeof value==='object'&&!Array.isArray(value)?value:null}catch{return null}
 }
 const VIDEO_MAX=200*1024*1024, PART_SIZE=8*1024*1024;
-async function isPublished(db,id){if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))return false;await videoTable(db);return !!await db.prepare("SELECT id FROM creator_videos WHERE id=? AND state='published'").bind(id).first();}
+async function isPublished(db,id){if(typeof id!=='string'||!/^[a-f0-9]{64}$/.test(id))return false;return !!await withSchema(()=>db.prepare("SELECT id FROM creator_videos WHERE id=? AND state='published'").bind(id).first(),()=>videoTable(db));}
 const isReviewer=(env,user)=>!!user&&!!env.ADMIN_GITHUB_ID&&String(user.id)===String(env.ADMIN_GITHUB_ID);
 async function creatorTable(db){await db.prepare("CREATE TABLE IF NOT EXISTS creator_access (user_id TEXT PRIMARY KEY REFERENCES users(id), status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL)").bind().run();}
-async function creatorAccess(env,user){if(!user)return {status:'none'};if(isReviewer(env,user))return {status:'approved'};await creatorTable(env.DB);return await env.DB.prepare('SELECT status,note,reason FROM creator_access WHERE user_id=?').bind(user.id).first()||{status:'none'};}
+async function creatorAccess(env,user){if(!user)return {status:'none'};if(isReviewer(env,user))return {status:'approved'};return await withSchema(()=>env.DB.prepare('SELECT status,note,reason FROM creator_access WHERE user_id=?').bind(user.id).first(),()=>creatorTable(env.DB))||{status:'none'};}
 async function creatorPermissions(request,env,user,path){
  await creatorTable(env.DB);
  if(path==='/api/creator-application'){
@@ -132,6 +132,57 @@ async function multipartWallpaper(request,db,bucket,row,meta,key,action){
  }
  return json({error:'不支持这个操作。'},405);
 }
+// Existing installations should never run schema DDL on the playback path.
+// Bootstrap only a missing schema, without caching D1 promises across requests.
+async function withSchema(query,init){
+ try{return await query();}
+ catch(error){
+  if(!/no such table/i.test(error.message))throw error;
+  await init();
+  return query();
+ }
+}
+function streamMediaKey(row){return 'videos/'+row.user_id+'/'+row.id+'.mp4';}
+async function streamMedia(request,bucket,row,key,published){
+  const range=request.headers.get('Range');let options={},start=0,end=row.size-1;
+  if(range){const m=range.match(/^bytes=(\d*)-(\d*)$/);if(!m||!m[1]&&!m[2])return new Response(null,{status:416,headers:{'Content-Range':'bytes */'+row.size}});if(m[1]){start=Number(m[1]);end=m[2]?Math.min(Number(m[2]),end):end;}else start=Math.max(0,row.size-Number(m[2]));if(start>end||start>=row.size)return new Response(null,{status:416,headers:{'Content-Range':'bytes */'+row.size}});options={range:{offset:start,length:end-start+1}};}
+  const object=await bucket.get(key,options);if(!object)return json({error:'壁纸暂时无法读取。'},404);
+  const headers={'Content-Type':row.mime,'Content-Length':String(end-start+1),'Accept-Ranges':'bytes','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'};if(published){
+   headers.ETag='"'+row.sha256+'"';
+   headers['X-CCBCM-SHA256']=row.sha256;
+   headers['X-CCBCM-Size']=String(row.size);
+  }
+  if(range)headers['Content-Range']=`bytes ${start}-${end}/${row.size}`;return new Response(object.body,{status:range?206:200,headers});
+}
+async function readPublished(request,env,id,action){
+ const db=env.DB;
+ const row=await withSchema(()=>db.prepare(`SELECT v.id,v.user_id,v.size,v.sha256,
+   COALESCE(m.mime,'video/mp4') AS mime,c.version,
+   CASE WHEN c.version IS NULL AND ?='cover' THEN v.poster END AS legacy
+   FROM creator_videos v LEFT JOIN wallpaper_media m ON m.id=v.id
+   LEFT JOIN wallpaper_covers c ON c.id=v.id
+   WHERE v.id=? AND v.state='published'`).bind(action,id).first(),()=>videoTable(db));
+ if(!row)return json({error:'作品尚未公开或已下架。'},404);
+ if(action==='manifest')return json({size:row.size,sha256:row.sha256,mime:row.mime});
+ const bucket=env.CREATOR_ASSETS;
+ if(!bucket)return json({error:'文件存储暂时不可用。'},503);
+ // Validate publication and the active version before any conditional response.
+ if(action==='cover'){
+  if(!row.version){
+   if(!row.legacy?.startsWith('data:image/jpeg;base64,'))return json({error:'封面暂不可用。'},404);
+   return new Response(Uint8Array.from(atob(row.legacy.split(',')[1]),x=>x.charCodeAt(0)),
+    {headers:{'Content-Type':'image/jpeg','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
+  }
+  const headers={'Content-Type':'image/jpeg','Cache-Control':'private, no-cache',ETag:'"'+row.version+'"','X-Content-Type-Options':'nosniff'};
+  if(request.headers.get('If-None-Match')===headers.ETag)return new Response(null,{status:304,headers});
+  const object=await bucket.get('covers/'+id+'/'+row.version+'.jpg');
+  if(!object)return json({error:'封面暂不可用。'},404);
+  return new Response(object.body,{headers});
+ }
+ if(!request.headers.has('Range')&&request.headers.get('If-None-Match')==='"'+row.sha256+'"')
+  return new Response(null,{status:304,headers:{ETag:'"'+row.sha256+'"','Cache-Control':'private, no-store','X-CCBCM-Mime':row.mime,'X-CCBCM-SHA256':row.sha256}});
+ return streamMedia(request,bucket,row,streamMediaKey(row),true);
+}
 async function handleVideos(request,env,user,path){
  await videoTable(env.DB);await reviewTable(env.DB);const db=env.DB,bucket=env.CREATOR_ASSETS;
  if(!bucket)return json({error:'文件存储暂时不可用。'},503);
@@ -148,7 +199,7 @@ async function handleVideos(request,env,user,path){
   }
  }
  const match=path.match(/^\/api\/videos\/([a-f0-9]{64})(?:\/(content|cover|submit|publish|unlist|begin|part|complete))?$/);if(!match)return json({error:'找不到这件作品。'},404);
- const row=await db.prepare('SELECT * FROM creator_videos WHERE id=? AND user_id=?').bind(match[1],user.id).first();if(!row)return json({error:'找不到这件作品。'},404);const metadata=await db.prepare('SELECT * FROM wallpaper_media WHERE id=?').bind(row.id).first();row.mime=metadata?.mime||'video/mp4';const key='videos/'+row.user_id+'/'+row.id+'.mp4',action=match[2];
+ const row=await db.prepare('SELECT * FROM creator_videos WHERE id=? AND user_id=?').bind(match[1],user.id).first();if(!row)return json({error:'找不到这件作品。'},404);const metadata=await db.prepare('SELECT * FROM wallpaper_media WHERE id=?').bind(row.id).first();row.mime=metadata?.mime||'video/mp4';const key=streamMediaKey(row),action=match[2];
  if(['begin','part','complete'].includes(action))return multipartWallpaper(request,db,bucket,row,metadata,key,action);
  if(action==='cover'&&request.method==='PUT'){
   if(!['reserved','ready','unlisted','failed'].includes(row.state))return json({error:'请先下架作品，再修改封面并重新提交审核。'},409);
@@ -178,10 +229,7 @@ async function handleVideos(request,env,user,path){
  }
  if(action==='content'&&request.method==='GET'){
   if(!['ready','review','approved','published','unlisted'].includes(row.state))return json({error:'壁纸尚未上传完成。'},409);
-  const range=request.headers.get('Range');let options={},start=0,end=row.size-1;
-  if(range){const m=range.match(/^bytes=(\d*)-(\d*)$/);if(!m||!m[1]&&!m[2])return new Response(null,{status:416,headers:{'Content-Range':'bytes */'+row.size}});if(m[1]){start=Number(m[1]);end=m[2]?Math.min(Number(m[2]),end):end;}else start=Math.max(0,row.size-Number(m[2]));if(start>end||start>=row.size)return new Response(null,{status:416,headers:{'Content-Range':'bytes */'+row.size}});options={range:{offset:start,length:end-start+1}};}
-  const object=await bucket.get(key,options);if(!object)return json({error:'壁纸暂时无法读取。'},404);
-  const headers={'Content-Type':row.mime,'Content-Length':String(end-start+1),'Accept-Ranges':'bytes','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'};if(range)headers['Content-Range']=`bytes ${start}-${end}/${row.size}`;return new Response(object.body,{status:range?206:200,headers});
+  return streamMedia(request,bucket,row,key,false);
  }
  if(['publish','unlist'].includes(action)&&request.method==='POST'){
  const from=action==='publish'?'approved':'published',to=action==='publish'?'published':'unlisted';
@@ -204,20 +252,27 @@ async function handleVideos(request,env,user,path){
  }
  return json({error:'不支持这个操作。'},405);
 }
-async function discoveryClicks(request,env){
- const db=env.DB,day=Math.floor((Date.now()+8*3600000)/86400000);
+async function initDiscovery(db){
  await videoTable(db);
  await db.prepare('CREATE TABLE IF NOT EXISTS discovery_clicks (day INTEGER NOT NULL,work_id TEXT NOT NULL,visitor TEXT NOT NULL,PRIMARY KEY(day,work_id,visitor))').bind().run();
- if(request.method==='GET'){
-  const items=(await db.prepare("SELECT work_id AS id,COUNT(*) AS clicks FROM discovery_clicks WHERE day=? AND (work_id IN ('blue','cat','lines','caffeine','tux') OR EXISTS(SELECT 1 FROM creator_videos WHERE id=work_id AND state='published')) GROUP BY work_id ORDER BY clicks DESC,work_id LIMIT 2000").bind(day).all()).results;
-  return json({day,items});
- }
+}
+const discoveryDay=()=>Math.floor((Date.now()+8*3600000)/86400000);
+async function dailyRanking(db,day){
+ const {results}=await withSchema(()=>db.prepare(`SELECT work_id AS id,COUNT(*) AS clicks
+   FROM discovery_clicks WHERE day=? AND (work_id IN ('blue','cat','lines','caffeine','tux')
+   OR EXISTS(SELECT 1 FROM creator_videos WHERE id=work_id AND state='published'))
+   GROUP BY work_id ORDER BY clicks DESC,work_id LIMIT 2000`).bind(day).all(),()=>initDiscovery(db));
+ return results;
+}
+async function discoveryClicks(request,env){
+ const db=env.DB,day=discoveryDay();
+ if(request.method==='GET')return json({day,items:await dailyRanking(db,day)});
  if(request.method!=='POST')return json({error:'不支持这个操作。'},405);
  const b=await bodyJSON(request);if(!b||typeof b.id!=='string'||!ids.has(b.id)&&!await isPublished(db,b.id))return json({error:'作品未公开。'},404);
  // Count intentional detail opens, never autoplay/impressions. Only a daily salted digest is stored.
  const ip=request.headers.get('CF-Connecting-IP');if(!ip)return json({ok:true});
  const visitor=await hash(day+'|'+env.GITHUB_CLIENT_SECRET+'|'+ip+'|'+(request.headers.get('User-Agent')||'').slice(0,256));
- await db.prepare('INSERT OR IGNORE INTO discovery_clicks(day,work_id,visitor) VALUES(?,?,?)').bind(day,b.id,visitor).run();
+ await withSchema(()=>db.prepare('INSERT OR IGNORE INTO discovery_clicks(day,work_id,visitor) VALUES(?,?,?)').bind(day,b.id,visitor).run(),()=>initDiscovery(db));
  if(Math.random()<0.02)await db.prepare('DELETE FROM discovery_clicks WHERE day<?').bind(day-7).run();
  return json({ok:true});
 }
@@ -386,22 +441,25 @@ export async function onRequest({request,env}) {
       return redirect(ORIGIN+'/#downloads',[cookie('__Host-ccbcm-state','',0),cookie('__Host-ccbcm-session',session,30*86400)]);
     }
     if(path==='/api/published-videos'&&request.method==='GET'){
-      await videoTable(env.DB);return json({items:(await env.DB.prepare("SELECT v.id,v.title,v.description,v.poster,v.size,c.width,c.height,COALESCE((SELECT mime FROM wallpaper_media WHERE id=v.id),'video/mp4') AS mime,u.login FROM creator_videos v JOIN users u ON u.id=v.user_id LEFT JOIN wallpaper_covers c ON c.id=v.id WHERE v.state='published' ORDER BY v.updated_at DESC").bind().all()).results});
+      // The web grid has an HD index for older works. Native clients keep the full response.
+      const compact=url.searchParams.get('view')==='grid';
+      const catalog=withSchema(()=>env.DB.prepare(`SELECT v.id,v.title,v.description,
+        CASE WHEN ? AND v.poster LIKE 'data:%' THEN '/api/published-videos/'||v.id||'/cover' ELSE v.poster END AS poster,
+        v.size,c.width,c.height,COALESCE(m.mime,'video/mp4') AS mime,u.login
+        FROM creator_videos v JOIN users u ON u.id=v.user_id
+        LEFT JOIN wallpaper_covers c ON c.id=v.id LEFT JOIN wallpaper_media m ON m.id=v.id
+        WHERE v.state='published' ORDER BY v.updated_at DESC`).bind(compact?1:0).all(),()=>videoTable(env.DB));
+      const [{results},ranking]=await Promise.all([catalog,
+        compact?dailyRanking(env.DB,discoveryDay()).catch(()=>[]):undefined]);
+      return json({items:results,ranking});
     }
     if(path==='/api/published-videos/blue/manifest'&&request.method==='GET')return json({sha256:'c14abe7d5151c4e4195bdd1c934899952cd594bd4500dafb965a8b131f5c70de',size:382493,mime:'video/mp4'});
     const staticMatch=path.match(/^\/api\/published-videos\/(cat|lines|caffeine|tux)\/manifest$/);
     if(staticMatch&&request.method==='GET')return json(({"cat": {"sha256": "ee71ada72d5e0649274453d926ac229f91a46a92936af0e274346458fccc6137", "size": 204031}, "lines": {"sha256": "4d1d69b3fab9eb3f0779f6f15dfde918c99e2a2b53878d7badc7abae5744523b", "size": 1542233}, "caffeine": {"sha256": "aa4084a66cf240ac336604916d86e62133a87c0c3355717b26fa63dda2c4b20d", "size": 216647}, "tux": {"sha256": "7265a930a86724c4018712ceb7b9d5c475c205b7672a8fbd33f9343b560124dd", "size": 220612}})[staticMatch[1]]);
-    const manifest=path.match(/^\/api\/published-videos\/([a-f0-9]{64})\/manifest$/);
-    if(manifest&&request.method==='GET'){await videoTable(env.DB);const row=await env.DB.prepare("SELECT sha256,size,COALESCE((SELECT mime FROM wallpaper_media WHERE id=creator_videos.id),'video/mp4') AS mime FROM creator_videos WHERE id=? AND state='published'").bind(manifest[1]).first();return row?json(row):json({error:'壁纸未上架或已下架。'},404);}
-    const publicVideo=path.match(/^\/api\/published-videos\/([a-f0-9]{64})\/(content|cover)$/);
-    if(publicVideo&&request.method==='GET'){
-      await videoTable(env.DB);const row=await env.DB.prepare("SELECT user_id FROM creator_videos WHERE id=? AND state='published'").bind(publicVideo[1]).first();
-      if(!row)return json({error:'作品尚未公开或已下架。'},404);
-      return await handleVideos(request,env,{id:row.user_id},'/api/videos/'+publicVideo[1]+'/'+publicVideo[2]);
-    }
+    const publicVideo=path.match(/^\/api\/published-videos\/([a-f0-9]{64})\/(content|cover|manifest)$/);
+    if(publicVideo&&request.method==='GET')return await readPublished(request,env,publicVideo[1],publicVideo[2]);
     if(path==='/api/creators'&&request.method==='GET'){
-      await creatorTable(env.DB);await spaces(env.DB);await avatarTable(env.DB);await videoTable(env.DB);
-      const rows=(await env.DB.prepare("SELECT u.id,u.login,u.name,p.nickname,p.bio,p.avatar,a.image,(SELECT COUNT(*) FROM creator_videos v WHERE v.user_id=u.id AND v.state='published') AS published_count FROM users u LEFT JOIN profiles p ON p.user_id=u.id LEFT JOIN avatars a ON a.user_id=u.id LEFT JOIN creator_access c ON c.user_id=u.id WHERE u.id=? OR c.status='approved' ORDER BY CASE WHEN u.id=? THEN 0 ELSE 1 END,lower(u.login) LIMIT 200").bind(env.ADMIN_GITHUB_ID||'',env.ADMIN_GITHUB_ID||'').all()).results;
+      const rows=(await withSchema(()=>env.DB.prepare("SELECT u.id,u.login,u.name,p.nickname,p.bio,p.avatar,a.image,(SELECT COUNT(*) FROM creator_videos v WHERE v.user_id=u.id AND v.state='published') AS published_count FROM users u LEFT JOIN profiles p ON p.user_id=u.id LEFT JOIN avatars a ON a.user_id=u.id LEFT JOIN creator_access c ON c.user_id=u.id WHERE u.id=? OR c.status='approved' ORDER BY CASE WHEN u.id=? THEN 0 ELSE 1 END,lower(u.login) LIMIT 200").bind(env.ADMIN_GITHUB_ID||'',env.ADMIN_GITHUB_ID||'').all(),async()=>{await creatorTable(env.DB);await spaces(env.DB);await avatarTable(env.DB);await videoTable(env.DB);})).results;
       return json({items:rows.map(p=>({login:p.login,name:p.nickname||p.name,bio:p.bio||'',avatar:p.avatar||'github',customAvatar:!!p.image,avatarUrl:p.image||(/^[0-9]+$/.test(p.id)?'https://avatars.githubusercontent.com/u/'+p.id+'?s=160':null),publishedCount:p.published_count+(p.login.toLowerCase()==='ccbcm'?5:0)}))});
     }
     if(path.startsWith('/api/people/')&&request.method==='GET') {
@@ -485,11 +543,10 @@ export async function onRequest({request,env}) {
       const response=json({ok:true});response.headers.append('Set-Cookie',cookie('__Host-ccbcm-session','',0));return response;
     }
     if(path==='/api/library'&&request.method==='GET'){
-      await spaces(env.DB);
-      const items=(await env.DB.prepare(`SELECT work_id AS id,MAX(downloaded) AS downloaded,MAX(favorite) AS favorite,MAX(date) AS date FROM (
+      const items=(await withSchema(()=>env.DB.prepare(`SELECT work_id AS id,MAX(downloaded) AS downloaded,MAX(favorite) AS favorite,MAX(date) AS date FROM (
        SELECT work_id,1 AS downloaded,0 AS favorite,created_at AS date FROM downloads WHERE user_id=?
        UNION ALL SELECT work_id,0 AS downloaded,1 AS favorite,created_at AS date FROM favorites WHERE user_id=?
-      ) GROUP BY work_id ORDER BY favorite DESC,date DESC,work_id`).bind(user.id,user.id).all()).results;
+      ) GROUP BY work_id ORDER BY favorite DESC,date DESC,work_id`).bind(user.id,user.id).all(),()=>spaces(env.DB))).results;
       return json({items:items.filter(x=>!['waves','clouds','net','city'].includes(x.id))});
     }
     if(path==='/api/downloads'&&request.method==='GET') {
