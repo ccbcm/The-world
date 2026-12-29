@@ -177,6 +177,85 @@ assert.equal((await req('logout','POST','a'.repeat(64))).status,200);
 assert.equal((await req('downloads','GET','a'.repeat(64))).status,401);
 const login=await req('auth/github');assert.equal(login.status,302);const auth=new URL(login.headers.get('Location'));assert.equal(auth.origin,'https://github.com');assert.equal(auth.searchParams.get('scope'),'read:user user:email');assert.ok(login.headers.get('Set-Cookie').includes('HttpOnly; Secure; SameSite=Lax'));
 assert.equal((await req('auth/callback?code=x&state=wrong')).headers.get('Location'),'https://ccbcm.net/?login=failed#downloads');
+// Exercise the complete handlers with synthetic GitHub responses and a real SQLite DB.
+const origin='https://ccbcm.net';
+const originalFetch=globalThis.fetch;
+async function github(id,login,email,verified=true){
+  const state='d'.repeat(64);
+  globalThis.fetch=async url=>{
+    if(url==='https://github.com/login/oauth/access_token')return Response.json({access_token:'test'});
+    if(url==='https://api.github.com/user')return Response.json({id,login,name:login});
+    if(url==='https://api.github.com/user/emails')return email===null?new Response('',{status:503}):
+      Response.json([{email,verified,primary:true},{email:'secondary@example.com',verified:true,primary:false}]);
+    throw Error('unexpected URL');
+  };
+  try{
+    const request=new Request(origin+'/api/auth/callback?code=test&state='+state,{headers:{Cookie:'__Host-ccbcm-state='+state}});
+    return await onRequest({request,env});
+  }finally{globalThis.fetch=originalFetch;}
+}
+let counter=0;
+async function emailLogin(email){
+  const now=Date.now(),code=String(100000+counter++);
+  sql.prepare('INSERT INTO email_codes(id,email,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)')
+    .run(code,email.trim().toLowerCase(),digest(code),now+60000,now);
+  return req('auth/email/verify','POST','',{email,code});
+}
+function session(response){
+  assert.equal(response.headers.get('Location'),origin+'/#downloads');
+  return response.headers.get('Set-Cookie').match(/__Host-ccbcm-session=([a-f0-9]{64})/)[1];
+}
+async function who(token){return (await (await req('account','GET',token)).json()).user?.id;}
+await req('auth/email/verify','POST','',{email:'init@example.com',code:'000000'});
+env.ADMIN_GITHUB_ID='5001';
+sql.exec(`INSERT INTO users VALUES('5001','legacy','Original',0);
+  INSERT INTO profiles VALUES('5001','原昵称','原简介','sea');
+  INSERT INTO favorites VALUES('5001','cat',1);
+  INSERT INTO downloads VALUES('5001','blue',2);
+  INSERT INTO creator_videos(id,user_id,title,size,sha256,state,created_at,updated_at)
+    VALUES('sample','5001','原作品',100,'test','published',1,1);`);
+const temp=session(await emailLogin('legacy@example.com'));
+assert.match(await who(temp),/^email:/);
+const gh=session(await github(5001,'legacy','Legacy@Example.com'));
+assert.equal(await who(temp),undefined);
+const mail=session(await emailLogin('  LEGACY@example.com '));
+for(const token of [gh,mail]){
+  assert.equal(await who(token),'5001');
+  assert.equal((await (await req('account','GET',token)).json()).reviewer,true);
+  assert.equal((await (await req('profile','GET',token)).json()).profile.name,'原昵称');
+  assert.deepEqual((await (await req('library','GET',token)).json()).items.map(w=>w.id),['cat','blue']);
+  assert.equal((await (await req('videos','GET',token)).json()).items[0].title,'原作品');
+}
+assert.equal(sql.prepare("SELECT count(*) n FROM users WHERE login='legacy'").get().n,1);
+assert.equal(sql.prepare("SELECT name FROM users WHERE id='5001'").get().name,'Original');
+assert.equal(await who(session(await github(5001,'legacy',null))),'5001');
+assert.equal(await who(session(await emailLogin('legacy@example.com'))),'5001');
+const newId=await who(session(await emailLogin('first@example.com')));
+assert.equal(await who(session(await github(5002,'first','first@example.com'))),newId);
+assert.equal(await who(session(await emailLogin('first@example.com'))),newId);
+assert.equal(await who(session(await github(5003,'unverified','first@example.com',false))),'5003');
+assert.equal(sql.prepare("SELECT count(*) n FROM email_accounts WHERE email='secondary@example.com'").get().n,0);
+assert.equal(await who(session(await github(5004,'fresh','fresh@example.com'))),'5004');
+assert.equal(await who(session(await emailLogin('fresh@example.com'))),'5004');
+assert.match((await github(5005,'another','legacy@example.com')).headers.get('Location'),/identity_conflict/);
+assert.equal(await who(session(await emailLogin('legacy@example.com'))),'5001');
+assert.equal(await who(session(await github(5002,'first','changed@example.com'))),newId);
+assert.notEqual(await who(session(await emailLogin('first@example.com'))),newId);
+assert.equal(await who(session(await emailLogin('changed@example.com'))),newId);
+sql.exec("INSERT INTO users VALUES('5006','independent','Independent',0)");
+const separate=session(await emailLogin('separate@example.com'));
+const separateId=await who(separate);
+assert.equal((await req('favorites','POST',separate,{id:'cat'})).status,200);
+assert.match((await github(5006,'independent','separate@example.com')).headers.get('Location'),/identity_conflict/);
+assert.equal(await who(session(await emailLogin('separate@example.com'))),separateId);
+assert.deepEqual((await (await req('favorites','GET',separate)).json()).items.map(x=>x.id),['cat']);
+sql.prepare('INSERT INTO email_codes(id,email,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)')
+  .run('once','fresh@example.com',digest('812345'),Date.now()+60000,Date.now());
+const both=await Promise.all([1,2].map(()=>req('auth/email/verify','POST','',{email:'fresh@example.com',code:'812345'})));
+assert.deepEqual(both.map(r=>r.status).sort(),[302,400]);
+sql.exec("DELETE FROM email_accounts WHERE user_id='5004'");
+assert.equal(await who(session(await emailLogin('fresh@example.com'))),'5004');
+console.log('PASS: legacy GitHub, verified primary, email-first, no identity overwrite, session revocation, private data preservation');
 sql.prepare('UPDATE sessions SET expires_at=0').run();assert.equal((await req('downloads','GET','b'.repeat(64))).status,401);
 assert.equal((await (await onRequest({env:{},request:new Request('https://ccbcm.net/api/account')})).json()).ready,false);
 console.log('PASS: profile validation/public fields, private favorites/isolation/CSRF,  unauthenticated requests, CSRF, invalid assets, user isolation, duplicate downloads, logout, expiry, OAuth state and unconfigured service');

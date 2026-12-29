@@ -227,6 +227,7 @@ async function emailTables(db){
  await db.prepare('CREATE INDEX IF NOT EXISTS email_codes_lookup ON email_codes(email,created_at)').bind().run();
  await db.prepare('CREATE TABLE IF NOT EXISTS auth_identities (provider TEXT NOT NULL,provider_id TEXT NOT NULL,user_id TEXT NOT NULL REFERENCES users(id),email TEXT NOT NULL DEFAULT "",created_at INTEGER NOT NULL,PRIMARY KEY(provider,provider_id))').bind().run();
  await db.prepare('CREATE INDEX IF NOT EXISTS auth_identities_email ON auth_identities(email)').bind().run();
+ await db.prepare("CREATE UNIQUE INDEX IF NOT EXISTS github_identity_owner ON auth_identities(user_id) WHERE provider='github'").bind().run();
 }
 function normalizeEmail(value){return typeof value==='string'?value.trim().toLowerCase():'';}
 function supportedEmail(email){return /^[^\s@]{1,80}@[a-z0-9.-]{2,190}\.[a-z]{2,}$/i.test(email);}
@@ -234,6 +235,76 @@ async function sendEmailCode(env,email,code){
  if(!env.RESEND_API_KEY||!env.EMAIL_FROM)throw Error('邮箱登录服务尚未配置发信地址。');
  const response=await fetch('https://api.resend.com/emails',{method:'POST',headers:{Authorization:'Bearer '+env.RESEND_API_KEY,'Content-Type':'application/json'},body:JSON.stringify({from:env.EMAIL_FROM,to:[email],subject:'CCBCM 登录验证码',text:`你的 CCBCM 登录验证码是 ${code}，10 分钟内有效。如非本人操作，请忽略此邮件。`})});
  if(!response.ok)throw Error('验证码邮件发送失败，请稍后重试。');
+}
+async function draftTable(db) {
+  await db.prepare('CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),title TEXT NOT NULL,description TEXT NOT NULL,updated_at INTEGER NOT NULL)').bind().run();
+}
+async function reportTable(db) {
+  await db.prepare("CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,work_id TEXT NOT NULL,reason TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'open',created_at INTEGER NOT NULL, UNIQUE(user_id,work_id))").bind().run();
+}
+// Never select an account by display name or GitHub handle.
+async function emailOwner(db,email) {
+  const {results}=await db.prepare(ownerQuery).bind(email,email).all();
+  if(results.length>1)throw Error('identity_conflict');
+  return results[0]?.user_id;
+}
+const ownerQuery=`SELECT user_id FROM email_accounts WHERE lower(email)=?
+    UNION SELECT user_id FROM auth_identities WHERE provider='github' AND lower(email)=?`;
+
+// A concurrent login may claim the address between lookup and batch. A NULL
+// owner violates NOT NULL and rolls the entire D1 batch back on a mismatch.
+function bindAddress(db,email,userId,now) {
+  return db.prepare(`INSERT INTO email_accounts(email,user_id,created_at) VALUES(?,?,?)
+    ON CONFLICT(email) DO UPDATE SET user_id=NULL WHERE email_accounts.user_id<>excluded.user_id`).bind(email,userId,now);
+}
+async function loginGithub(db,user,email) {
+  const id=String(user.id),now=Date.now();
+  const original=await db.prepare('SELECT id FROM users WHERE id=?').bind(id).first();
+  const identity=await db.prepare("SELECT user_id,email FROM auth_identities WHERE provider='github' AND provider_id=?").bind(id).first();
+  const byEmail=email?await emailOwner(db,email):null;
+  // Original GitHub accounts predate auth_identities. Keep their numeric
+  // primary key: profiles, R2 keys, permissions and libraries depend on it.
+  if(original && identity && identity.user_id!==id)throw Error('identity_conflict');
+  const userId=original?.id||identity?.user_id||byEmail||id;
+  if(userId!==id && !userId.startsWith('email:'))throw Error('identity_conflict');
+  const steps=[];
+  if(byEmail && byEmail!==userId) {
+    // A legacy user may have tried email first. Only reclaim a pristine
+    // email-only record. Never transfer sessions or overwrite user content.
+    if(!original || !byEmail.startsWith('email:'))throw Error('identity_conflict');
+    await spaces(db);await avatarTable(db);await creatorTable(db);await videoTable(db);
+    await draftTable(db);await reportTable(db);
+    const checks=['drafts','reports','profiles','avatars','creator_access','creator_videos','downloads','favorites','video_upload_daily','auth_identities'];
+    const empty=checks.map(t=>'NOT EXISTS (SELECT 1 FROM '+t+' WHERE user_id=e.user_id)').join(' AND ');
+    const safe=await db.prepare(`SELECT 1 FROM email_accounts e JOIN users u ON u.id=e.user_id
+      WHERE e.email=? AND e.user_id=? AND u.login=? AND ${empty}
+      AND NOT EXISTS (SELECT 1 FROM email_accounts x WHERE x.user_id=e.user_id AND x.email<>e.email)`)
+      .bind(email,byEmail,'email-'+byEmail.slice(6,22)).first();
+    if(!safe)throw Error('identity_conflict');
+    steps.push(db.prepare(`UPDATE email_accounts AS e SET user_id=? WHERE email=? AND user_id=? AND ${empty}`).bind(userId,email,byEmail),
+      db.prepare('DELETE FROM sessions WHERE user_id=?').bind(byEmail));
+  }
+  const other=await db.prepare("SELECT 1 FROM auth_identities WHERE provider='github' AND user_id=? AND provider_id<>?").bind(userId,id).first();
+  if(other)throw Error('identity_conflict');
+  const session=random();
+  steps.push(
+    db.prepare(`INSERT INTO users(id,login,name,created_at) VALUES(?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET login=excluded.login`).bind(userId,user.login,user.name||user.login,now),
+    db.prepare(`INSERT INTO auth_identities(provider,provider_id,user_id,email,created_at) VALUES('github',?,?,?,?)
+      ON CONFLICT(provider,provider_id) DO UPDATE SET
+      user_id=CASE WHEN auth_identities.user_id=excluded.user_id THEN excluded.user_id END,
+      email=COALESCE(NULLIF(excluded.email,''),auth_identities.email)`).bind(id,userId,email,now)
+  );
+  if(email) {
+    if(identity?.email && normalizeEmail(identity.email)!==email) {
+      steps.push(db.prepare('DELETE FROM email_accounts WHERE user_id=? AND lower(email)=?').bind(userId,normalizeEmail(identity.email)));
+    }
+    steps.push(bindAddress(db,email,userId,now));
+  }
+  steps.push(db.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now),
+    db.prepare('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(await hash(session),userId,now+30*86400000));
+  await db.batch(steps);
+  return session;
 }
 async function emailAuth(request,env,path){
  await emailTables(env.DB);
@@ -243,7 +314,7 @@ async function emailAuth(request,env,path){
  if(path==='/api/auth/email/request'){
   const recent=await env.DB.prepare('SELECT id FROM email_codes WHERE email=? AND created_at>? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1').bind(email,Date.now()-60000).first();
   if(recent)return json({error:'验证码已发送，请稍后再试。'},429);
-  const code=String(Math.floor(100000+Math.random()*900000)),id=random();
+  const code=String(100000+crypto.getRandomValues(new Uint32Array(1))[0]%900000),id=random();
   try{await sendEmailCode(env,email,code);await env.DB.prepare('INSERT INTO email_codes(id,email,code_hash,expires_at,created_at) VALUES(?,?,?,?,?)').bind(id,email,await hash(code),Date.now()+10*60000,Date.now()).run();return json({ok:true});}catch(error){return json({error:error.message||'验证码发送失败。'},503);}
  }
  if(path==='/api/auth/email/verify'){
@@ -251,11 +322,25 @@ async function emailAuth(request,env,path){
   const row=await env.DB.prepare('SELECT * FROM email_codes WHERE email=? AND used_at IS NULL ORDER BY created_at DESC LIMIT 1').bind(email).first();
   if(!row||row.expires_at<Date.now()||row.attempts>=5)return json({error:'验证码已失效，请重新获取。'},400);
   if(await hash(code)!==row.code_hash){await env.DB.prepare('UPDATE email_codes SET attempts=attempts+1 WHERE id=?').bind(row.id).run();return json({error:'验证码不正确。'},400);}
-  const existing=await env.DB.prepare('SELECT user_id FROM email_accounts WHERE email=?').bind(email).first();
-  const identity=await env.DB.prepare('SELECT user_id FROM auth_identities WHERE lower(email)=lower(?) ORDER BY created_at LIMIT 1').bind(email).first();
-  const userId=existing?.user_id||identity?.user_id||'email:'+await hash(email),login='email-'+(await hash(email)).slice(0,16),name=email.split('@')[0].slice(0,40);
-  await env.DB.batch([env.DB.prepare('INSERT INTO users(id,login,name,created_at) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=CASE WHEN users.name LIKE "email-%" THEN excluded.name ELSE users.name END').bind(userId,login,name,Date.now()),env.DB.prepare('INSERT INTO email_accounts(email,user_id,created_at) VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET user_id=excluded.user_id').bind(email,userId,Date.now()),env.DB.prepare('UPDATE email_codes SET used_at=? WHERE id=?').bind(Date.now(),row.id)]);
-  const session=random();await env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(Date.now()).run();await env.DB.prepare('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(await hash(session),userId,Date.now()+30*86400000).run();
+  const now=Date.now();
+  const claimed=await env.DB.prepare('UPDATE email_codes SET used_at=? WHERE id=? AND used_at IS NULL AND expires_at>? AND attempts<5').bind(now,row.id,now).run();
+  if(!changed(claimed))return json({error:'验证码已失效，请重新获取。'},400);
+  const existing=await emailOwner(env.DB,email);
+  // Never derive an account ID from an address: a retired address may
+  // later belong to someone else. Existing bindings stay authoritative.
+  const userId=existing||'email:'+random(),session=random();
+  const steps=[];
+  if(!existing)steps.push(env.DB.prepare('INSERT INTO users(id,login,name,created_at) VALUES(?,?,?,?)')
+    .bind(userId,'email-'+userId.slice(6,22),email.split('@')[0].slice(0,40),now));
+  // Check the binding again inside the session transaction. Do not recreate
+  // a removed address from a stale read during a GitHub primary-email change.
+  if(!existing)steps.push(bindAddress(env.DB,email,userId,now));
+  steps.push(env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(now),
+    env.DB.prepare(`INSERT INTO sessions(token_hash,user_id,expires_at)
+      SELECT ?,min(user_id),? FROM (${ownerQuery}) HAVING count(*)=1 AND min(user_id)=?`)
+      .bind(await hash(session),now+30*86400000,email,email,userId));
+  const results=await env.DB.batch(steps);
+  if(!changed(results.at(-1)))throw Error('identity_conflict');
   return redirect(ORIGIN+'/#downloads',[cookie('__Host-ccbcm-session',session,30*86400)]);
  }
  return json({error:'找不到这个操作。'},404);
@@ -287,20 +372,17 @@ export async function onRequest({request,env}) {
       stage='profile';
       const profile=await fetch('https://api.github.com/user',{headers:{'Authorization':'Bearer '+token.access_token,'User-Agent':'CCBCM','Accept':'application/vnd.github+json'}});
       const user=await profile.json();if(!profile.ok||!Number.isSafeInteger(user.id)||typeof user.login!=='string')throw Error('Profile failed');
-      const emailResponse=await fetch('https://api.github.com/user/emails',{headers:{'Authorization':'Bearer '+token.access_token,'User-Agent':'CCBCM','Accept':'application/vnd.github+json'}});
-      const emails=await emailResponse.json();const verifiedEmail=Array.isArray(emails)?emails.find(x=>x&&x.verified&&x.primary)?.email||emails.find(x=>x&&x.verified)?.email||'':'';
+      let verifiedEmail='';
+      try {
+        const response=await fetch('https://api.github.com/user/emails',{headers:{'Authorization':'Bearer '+token.access_token,'User-Agent':'CCBCM','Accept':'application/vnd.github+json'}});
+        const emails=response.ok?await response.json():[];
+        const primary=Array.isArray(emails)?emails.find(x=>x?.verified===true && x.primary===true):null;
+        const email=normalizeEmail(primary?.email);
+        if(supportedEmail(email))verifiedEmail=email;
+      }catch{ /* A missing email must not erase a previous binding. */ }
       stage='database';
       await emailTables(env.DB);
-      const knownIdentity=await env.DB.prepare('SELECT user_id FROM auth_identities WHERE provider=? AND provider_id=?').bind('github',String(user.id)).first();
-      const knownEmail=verifiedEmail?await env.DB.prepare('SELECT user_id FROM email_accounts WHERE lower(email)=lower(?)').bind(verifiedEmail.toLowerCase()).first():null;
-      const userId=knownIdentity?.user_id||knownEmail?.user_id||String(user.id);
-      const session=random();await env.DB.batch([
-        env.DB.prepare('INSERT INTO users(id,login,name,created_at) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET login=excluded.login,name=excluded.name').bind(userId,user.login,user.name||user.login,Date.now()),
-        env.DB.prepare('INSERT INTO auth_identities(provider,provider_id,user_id,email,created_at) VALUES(?,?,?,?,?) ON CONFLICT(provider,provider_id) DO UPDATE SET user_id=excluded.user_id,email=excluded.email').bind('github',String(user.id),userId,(verifiedEmail||'').toLowerCase(),Date.now()),
-        ...(verifiedEmail?[env.DB.prepare('INSERT INTO email_accounts(email,user_id,created_at) VALUES(?,?,?) ON CONFLICT(email) DO UPDATE SET user_id=excluded.user_id').bind(verifiedEmail.toLowerCase(),userId,Date.now())]:[]),
-        env.DB.prepare('DELETE FROM sessions WHERE expires_at<?').bind(Date.now()),
-        env.DB.prepare('INSERT INTO sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(await hash(session),userId,Date.now()+30*86400000)
-      ]);
+      const session=await loginGithub(env.DB,user,verifiedEmail);
       return redirect(ORIGIN+'/#downloads',[cookie('__Host-ccbcm-state','',0),cookie('__Host-ccbcm-session',session,30*86400)]);
     }
     if(path==='/api/published-videos'&&request.method==='GET'){
@@ -334,7 +416,7 @@ export async function onRequest({request,env}) {
     const creatorWrite=(path==='/api/drafts'&&request.method==='POST')||((path==='/api/videos'||path.startsWith('/api/videos/'))&&['POST','PUT','PATCH'].includes(request.method)&&!path.endsWith('/unlist'));
     if(creatorWrite&&(await creatorAccess(env,user)).status!=='approved')return json({error:'请先申请创作者，通过审核后即可上传和发布。'},403);
     if(path==='/api/reports'||path==='/api/moderation/reports'){
-      await env.DB.prepare("CREATE TABLE IF NOT EXISTS reports (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,work_id TEXT NOT NULL,reason TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'open',created_at INTEGER NOT NULL, UNIQUE(user_id,work_id))").bind().run();
+      await reportTable(env.DB);
       if(path==='/api/moderation/reports'){
         if(!isReviewer(env,user))return json({error:'只有管理员可以处理举报。'},403);
         if(request.method==='GET')return json({items:(await env.DB.prepare("SELECT r.id,r.work_id,r.reason,r.state,u.login,v.title FROM reports r JOIN users u ON u.id=r.user_id LEFT JOIN creator_videos v ON v.id=r.work_id ORDER BY r.created_at DESC LIMIT 200").bind().all()).results});
@@ -354,7 +436,7 @@ export async function onRequest({request,env}) {
       catch{return json({error:'文件存储暂时不可用。'},503);}
     }
     if(path==='/api/drafts') {
-      await env.DB.prepare('CREATE TABLE IF NOT EXISTS drafts (id TEXT PRIMARY KEY,user_id TEXT NOT NULL REFERENCES users(id),title TEXT NOT NULL,description TEXT NOT NULL,updated_at INTEGER NOT NULL)').bind().run();
+      await draftTable(env.DB);
       if(request.method==='GET')return json({items:(await env.DB.prepare('SELECT id,title,description,updated_at FROM drafts WHERE user_id=? ORDER BY updated_at DESC').bind(user.id).all()).results});
       if(request.method==='POST') {
         const b=await bodyJSON(request);if(!b||typeof b.title!=='string'||!b.title.trim()||b.title.length>100||typeof b.description!=='string'||b.description.length>1500)return json({error:'请填写标题（100 字内）和简介（1500 字内）。'},400);
@@ -425,5 +507,6 @@ export async function onRequest({request,env}) {
       await env.DB.prepare('INSERT INTO downloads(user_id,work_id,created_at) VALUES(?,?,?) ON CONFLICT(user_id,work_id) DO NOTHING').bind(user.id,id,Date.now()).run();return json({ok:true});
     }
     return json({error:'找不到这个操作。'},404);
-  }catch(error){const reason=['bad_verification_code','incorrect_client_credentials','redirect_uri_mismatch','token_exchange_failed'].includes(error.message)?error.message:stage;console.error('CCBCM_AUTH_FAILURE',reason);if(path==='/api/auth/callback')return redirect(ORIGIN+'/?login=failed&reason='+reason+'#downloads',[cookie('__Host-ccbcm-state','',0)]);return json({error:'登录暂时未完成，请从网站重新发起登录。',code:reason},503);}
+  }catch(error){if(error.message==='identity_conflict' && path==='/api/auth/email/verify')return json({error:'邮箱关联了不同账号，请使用原登录方式并联系站点管理员核对。'},409);
+    const reason=['identity_conflict','bad_verification_code','incorrect_client_credentials','redirect_uri_mismatch','token_exchange_failed'].includes(error.message)?error.message:stage;console.error('CCBCM_AUTH_FAILURE',reason);if(path==='/api/auth/callback')return redirect(ORIGIN+'/?login=failed&reason='+reason+'#downloads',[cookie('__Host-ccbcm-state','',0)]);return json({error:'登录暂时未完成，请从网站重新发起登录。',code:reason},503);}
 }
